@@ -1,161 +1,284 @@
 import csv
 import time
-from datetime import datetime
 from pathlib import Path
+from datetime import datetime
 
 import serial
 
 from vision import collect_posture
 from esp32 import read_batch
 
-CSV_PATH = Path(__file__).resolve().parent.parent / "old_trials.csv"
+
+# ---------------- CONFIGURATION ----------------
+
 SERIAL_PORT = "/dev/cu.usbserial-0001"
 BAUD_RATE = 115200
+CAMERA_INDEX = 0
+
+# Save in the conrad_challenge project root
+CSV_PATH = Path(__file__).resolve().parent.parent / "trials.csv"
+
+POSTURE_FIELDS = [
+    "sideways_deg",
+    "shoulder_deg",
+    "hip_deg",
+    "forward_deg",
+]
+
+SENSOR_FIELDS = [
+    "left_fsr",
+    "right_fsr",
+    "gyro_x",
+    "gyro_y",
+    "gyro_z",
+    "sample_count",
+]
+
+CSV_FIELDS = [
+    "trial_id",
+    "timestamp",
+    "condition",
+    "left_strap_cm",
+    "right_strap_cm",
+    "comfortable_average_cm",
+] + POSTURE_FIELDS + SENSOR_FIELDS
 
 
-def get_length(side):
-    while True:
-        try:
-            length = float(input(f"{side} strap length (cm): "))
-            if 0 < length < float("inf"):
-                return length
-        except ValueError:
-            pass
+# ---------------- CSV FUNCTIONS ----------------
 
-        print("Enter a positive length in centimeters.")
+def check_csv():
+    """Prevent writing into a CSV with incompatible headers."""
+    if CSV_PATH.exists() and CSV_PATH.stat().st_size > 0:
+        with CSV_PATH.open("r", newline="") as f:
+            existing_headers = next(csv.reader(f), [])
 
-
-def collect_condition(ser, condition, loaded=False):
-    print(f"\n========== {condition} ==========")
-
-    if loaded:
-        print("Keep the backpack weight and contents unchanged.")
-        left = get_length("Left")
-        right = get_length("Right")
-    else:
-        left = None
-        right = None
-
-    input("Press Enter to open the camera...")
-
-    posture = collect_posture(
-        camera_index=0,
-        condition=condition
-    )
-
-    if posture is None:
-        raise RuntimeError("Camera capture cancelled.")
-
-    print("\nStand still in the same posture.")
-    print("Collecting the next 10-second sensor batch...")
-    sensors = read_batch(ser, timeout=30)
-
-    if not loaded:
-        sensors.pop("left_fsr", None)
-        sensors.pop("right_fsr", None)
-
-    return {
-        **posture,
-        **sensors,
-        "left_strap_cm": left,
-        "right_strap_cm": right,
-    }
+        if existing_headers != CSV_FIELDS:
+            raise ValueError(
+                f"\nCSV headers do not match: {CSV_PATH}\n"
+                "Rename the existing trials.csv to "
+                "trials_previous.csv before running again."
+            )
 
 
-def save_trials(rest, comfortable, equal, trial_id):
-    rows = []
+def get_next_trial_id():
+    """Find the next available trial number."""
+    if not CSV_PATH.exists() or CSV_PATH.stat().st_size == 0:
+        return 1
 
-    for condition, loaded in [
-        ("comfortable", comfortable),
-        ("equal_straps", equal),
-    ]:
-        row = {
-            "trial_id": trial_id,
-            "condition": condition,
-        }
+    with CSV_PATH.open("r", newline="") as f:
+        reader = csv.DictReader(f)
+        ids = [
+            int(row["trial_id"])
+            for row in reader
+            if row.get("trial_id")
+        ]
 
-        row.update({
-            f"rest_{key}": value
-            for key, value in rest.items()
-        })
+    return max(ids, default=0) + 1
 
-        row.update({
-            f"loaded_{key}": value
-            for key, value in loaded.items()
-        })
 
-        rows.append(row)
+def save_row(row):
+    """Append one completed condition to trials.csv."""
+    check_csv()
 
-    new_file = (
+    needs_header = (
         not CSV_PATH.exists()
         or CSV_PATH.stat().st_size == 0
     )
 
-    fields = list(rows[0].keys())
-
-    if not new_file:
-        with CSV_PATH.open("r", newline="") as f:
-            existing = next(csv.reader(f))
-
-        if set(existing) != set(fields):
-            print("CSV headers do not match.")
-            print("Back up or rename the old trials.csv first.")
-            return
-
-        fields = existing
-
     with CSV_PATH.open("a", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fields)
+        writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
 
-        if new_file:
+        if needs_header:
             writer.writeheader()
 
-        writer.writerows(rows)
+        writer.writerow(row)
 
-    print(f"\nSaved two loaded conditions to {CSV_PATH}")
+    print(f"Saved: {row['condition']}")
 
+
+# ---------------- INPUT FUNCTIONS ----------------
+
+def get_length(side):
+    """Read a positive strap length in centimeters."""
+    while True:
+        try:
+            length = float(
+                input(f"Enter {side} strap length (cm): ")
+            )
+
+            if length > 0:
+                return length
+
+        except ValueError:
+            pass
+
+        print("Please enter a positive number.")
+
+
+def wait_for_ready():
+    input("\nPress Enter when ready to capture posture...")
+
+
+# ---------------- MEASUREMENT ----------------
+
+def collect_condition(
+    ser,
+    trial_id,
+    condition,
+    left_length=None,
+    right_length=None,
+    average_length=None,
+    is_rest=False,
+):
+    print("\n" + "=" * 55)
+    print(f"CONDITION: {condition.upper()}")
+
+    if is_rest:
+        print("Remove the backpack.")
+        print("Stand naturally in your usual unloaded posture.")
+    else:
+        print(f"Left strap:  {left_length:.2f} cm")
+        print(f"Right strap: {right_length:.2f} cm")
+        print("Adjust the straps to these lengths.")
+        print("Stand naturally without deliberately correcting posture.")
+
+    wait_for_ready()
+
+    print("\nStarting camera posture capture...")
+
+    posture = collect_posture(camera_index=CAMERA_INDEX)
+
+    if not posture:
+        raise RuntimeError("Posture capture was cancelled or failed.")
+
+    print("\nCollecting sensor batch...")
+    start = time.monotonic()
+
+    sensors = read_batch(ser, timeout=30)
+
+    elapsed = time.monotonic() - start
+
+    if not sensors:
+        raise RuntimeError("No sensor batch received.")
+
+    print(f"Serial wait: {elapsed:.2f} seconds")
+    print(f"IMU samples: {sensors.get('sample_count', 'unknown')}")
+
+    row = {
+        "trial_id": trial_id,
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
+        "condition": condition,
+        "left_strap_cm": (
+            "" if left_length is None else round(left_length, 2)
+        ),
+        "right_strap_cm": (
+            "" if right_length is None else round(right_length, 2)
+        ),
+        "comfortable_average_cm": (
+            "" if average_length is None
+            else round(average_length, 2)
+        ),
+    }
+
+    for field in POSTURE_FIELDS:
+        row[field] = posture.get(field, "")
+
+    for field in SENSOR_FIELDS:
+        row[field] = sensors.get(field, "")
+
+    # Pressure is not meaningful without the backpack.
+    if is_rest:
+        row["left_fsr"] = ""
+        row["right_fsr"] = ""
+
+    save_row(row)
+
+
+# ---------------- MAIN EXPERIMENT ----------------
 
 def main():
-    trial_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+    check_csv()
+    trial_id = get_next_trial_id()
 
-    try:
-        with serial.Serial(
-            SERIAL_PORT, BAUD_RATE, timeout=1
-        ) as ser:
-            time.sleep(2)
+    print("\nCONRAD CHALLENGE POSTURE EXPERIMENT")
+    print(f"Trial ID: {trial_id}")
+    print(f"Output: {CSV_PATH}")
 
-            print("\n1. NO BACKPACK")
-            print("Remove the backpack, but keep the IMU attached.")
-            rest = collect_condition(ser, "REST")
+    with serial.Serial(
+        SERIAL_PORT,
+        BAUD_RATE,
+        timeout=1,
+    ) as ser:
 
-            print("\n2. COMFORTABLE BACKPACK")
-            print("Put on the backpack.")
-            print("Adjust both straps until comfortable.")
-            print("Do not deliberately equalize the straps.")
-            input("Press Enter when the fit is ready...")
+        time.sleep(2)
 
-            comfortable = collect_condition(
-                ser, "COMFORTABLE", loaded=True
+        # 1. No-backpack baseline
+        collect_condition(
+            ser=ser,
+            trial_id=trial_id,
+            condition="no_backpack",
+            is_rest=True,
+        )
+
+        # 2. Naturally comfortable backpack fit
+        print("\nPut on the backpack.")
+        print("Adjust both straps until the backpack feels comfortable.")
+        print("Do not intentionally make the straps equal.")
+
+        input("Press Enter once you have adjusted the backpack...")
+
+        left_comfort = get_length("left")
+        right_comfort = get_length("right")
+
+        average = (left_comfort + right_comfort) / 2
+
+        print(f"\nComfortable average: {average:.2f} cm")
+
+        collect_condition(
+            ser=ser,
+            trial_id=trial_id,
+            condition="comfortable",
+            left_length=left_comfort,
+            right_length=right_comfort,
+            average_length=average,
+        )
+
+        # 3. Equal-length straps
+        collect_condition(
+            ser=ser,
+            trial_id=trial_id,
+            condition="equal_straps",
+            left_length=average,
+            right_length=average,
+            average_length=average,
+        )
+
+        # 4-6. Right strap longer
+        for offset in [2, 4, 6]:
+            collect_condition(
+                ser=ser,
+                trial_id=trial_id,
+                condition=f"right_longer_{offset}cm",
+                left_length=average,
+                right_length=average + offset,
+                average_length=average,
             )
 
-            print("\n3. EQUAL-STRAP BACKPACK")
-            print("Set both straps to the same measured length.")
-            print("Only proceed if the fit is comfortable.")
-            input("Press Enter when the straps are equal...")
-
-            equal = collect_condition(
-                ser, "EQUAL STRAPS", loaded=True
+        # 7-9. Left strap longer
+        for offset in [2, 4, 6]:
+            collect_condition(
+                ser=ser,
+                trial_id=trial_id,
+                condition=f"left_longer_{offset}cm",
+                left_length=average + offset,
+                right_length=average,
+                average_length=average,
             )
 
-        save_trials(rest, comfortable, equal, trial_id)
-
-    except (
-        serial.SerialException,
-        TimeoutError,
-        RuntimeError,
-        KeyboardInterrupt,
-    ) as e:
-        print(f"\nTrial stopped: {e}")
+    print("\n" + "=" * 55)
+    print(f"Trial {trial_id} complete.")
+    print("All nine conditions have been saved.")
+    print(f"CSV: {CSV_PATH}")
 
 
 if __name__ == "__main__":

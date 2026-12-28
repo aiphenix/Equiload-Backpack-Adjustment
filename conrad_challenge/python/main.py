@@ -28,9 +28,8 @@ POSTURE_FIELDS = [
 SENSOR_FIELDS = [
     "left_fsr",
     "right_fsr",
-    "gyro_x",
-    "gyro_y",
-    "gyro_z",
+    "roll_deg",
+    "pitch_deg",
     "sample_count",
 ]
 

@@ -139,7 +139,7 @@ def fit_trial(rows, ei_threshold=0.001, calibration=None):
         kernel=Matern(length_scale=[3.0, 3.0], nu=2.5),
         optimizer=None,
         normalize_y=True,
-        alpha=1e-6
+        alpha=0.15
     ).fit(X, log_losses)
 
     center = centers[0]
@@ -157,15 +157,25 @@ def fit_trial(rows, ei_threshold=0.001, calibration=None):
     std = mean * np.sqrt(np.expm1(sigma**2))
     optimum = mean.argmin()
 
+    # Use the lowest predicted mean among measured, feasible settings.
+    fitted_mu, fitted_sd = model.predict(X[valid], return_std=True)
+    incumbent = np.exp(fitted_mu + 0.5 * fitted_sd**2).min()
+
     z = np.divide(
-        log_losses[best] - mu,
+        np.log(incumbent) - mu,
         sigma,
         out=np.zeros_like(mu),
         where=sigma > 0
     )
+    ei = incumbent * norm.cdf(z) - mean * norm.cdf(z - sigma)
 
-    ei = losses[best] * norm.cdf(z) - mean * norm.cdf(z - sigma)
-    ei = np.where(sigma > 0, ei, np.maximum(losses[best] - mean, 0))
+    # Convert normalized observation variance to a log-loss standard deviation.
+    tau = log_losses.std() * np.sqrt(model.alpha)
+    denom = np.hypot(tau, sigma)
+    adjustment = 1 - np.divide(
+        tau, denom, out=np.ones_like(mu), where=denom > 0
+    )
+    ei = np.maximum(ei, 0) * adjustment
 
     for pair in X:
         ei[np.all(np.isclose(grid, pair, rtol=0, atol=1e-8), axis=1)] = -np.inf

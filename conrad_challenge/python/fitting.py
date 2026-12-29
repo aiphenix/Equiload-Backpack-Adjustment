@@ -21,6 +21,7 @@ INITIAL = ["no_backpack", "comfortable", "equal_straps"] + [
     f"{side}_longer_{offset}cm" for side in ("right", "left") for offset in (2, 4, 6)
 ]
 LIMIT = 10
+HALF_RANGE = 7.85 / 2
 WARNING = "Experimental only. Faulty or uncalibrated sensors can distort both force penalties."
 
 
@@ -97,8 +98,8 @@ def fit_trial(rows, ei_threshold=0.001, calibration=None):
     reference = rows.loc[baseline, ANGLES].to_numpy(dtype=float)[0]
     centers = loaded["comfortable_average_cm"].dropna().astype(float).unique()
 
-    if len(centers) != 1 or not np.isfinite(centers[0]) or centers[0] <= 6:
-        raise ValueError("Expected one consistent comfortable_average_cm above 6")
+    if len(centers) != 1 or not np.isfinite(centers[0]) or centers[0] <= HALF_RANGE:
+        raise ValueError(f"Expected one consistent comfortable_average_cm above {HALF_RANGE}")
 
     if not np.isfinite(X).all() or (X <= 0).any() or len(np.unique(X, axis=0)) < 2:
         raise ValueError("Need at least two distinct positive strap settings")
@@ -127,7 +128,11 @@ def fit_trial(rows, ei_threshold=0.001, calibration=None):
         (posture, load_penalty, imbalance)
     ).mean(axis=1)
 
-    best = losses.argmin()
+    valid = np.all(np.abs(X - centers[0]) <= HALF_RANGE, axis=1)
+    if not valid.any():
+        raise ValueError("No measured configurations within adjustment range")
+
+    best = np.where(valid, losses, np.inf).argmin()
     log_losses = np.log(np.maximum(losses, 1e-10))
 
     model = GaussianProcessRegressor(
@@ -140,8 +145,8 @@ def fit_trial(rows, ei_threshold=0.001, calibration=None):
     center = centers[0]
 
     axis = np.arange(
-        np.ceil((center - 6) * 10),
-        np.floor((center + 6) * 10) + 1
+        np.ceil((center - HALF_RANGE) * 10),
+        np.floor((center + HALF_RANGE) * 10) + 1
     ) / 10
 
     grid = np.array(np.meshgrid(axis, axis)).reshape(2, -1).T
